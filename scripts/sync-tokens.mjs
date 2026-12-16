@@ -3,6 +3,7 @@
 //
 //   node scripts/sync-tokens.mjs           writes the local data/tokens.json
 //   node scripts/sync-tokens.mjs --push    updates data/tokens.json on GitHub directly
+//   ... --log <file>                       appends each line to <file> instead of printing it
 //
 // --push goes through the GitHub contents API instead of the local clone, so a dirty, stale or broken
 // checkout can never block the sync. It merges with the file on GitHub, so runs from any state are safe.
@@ -15,7 +16,7 @@
 // Claude Code deletes old transcripts after a while, so each day keeps the highest count ever seen
 // instead of being recomputed from whatever is still on disk.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,8 +28,15 @@ const timeZone = 'Europe/Berlin';
 const repo = 'maximilian467/maximilian467';
 const remotePath = 'data/tokens.json';
 
-// The scheduled task appends to one log file, so every line carries its time
-const log = message => console.log(`${new Date().toISOString()} ${message}`);
+// --log <file> appends every line to that file instead of printing it. The scheduled task uses it because
+// it starts node through `conhost --headless` (no window): nobody reads that console, so printing blocks.
+const logIndex = process.argv.indexOf('--log');
+const logFile = logIndex > 0 ? process.argv[logIndex + 1] : undefined;
+const log = message => {
+  const line = `${new Date().toISOString()} ${message}`;
+  if (logFile) appendFileSync(logFile, line + '\n');
+  else console.log(line);
+};
 
 function jsonlFiles(dir) {
   if (!existsSync(dir)) return [];
@@ -79,7 +87,7 @@ async function github(token, method, path, body) {
 }
 
 async function push(counted) {
-  const token = process.env.GITHUB_TOKEN ?? execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
+  const token = process.env.GITHUB_TOKEN ?? execFileSync('gh', ['auth', 'token'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   // A 409 means the file changed between read and write (another run, a card redraw). Read again and retry.
   for (let attempt = 1; attempt <= 3; attempt++) {
     const current = await github(token, 'GET', `contents/${remotePath}?ref=main`);
@@ -104,7 +112,13 @@ async function push(counted) {
 
 const counted = countDays();
 if (process.argv.includes('--push')) {
-  await push(counted);
+  // Logged rather than thrown, so a failed scheduled run leaves a trace in the log file
+  try {
+    await push(counted);
+  } catch (error) {
+    log(`Failed: ${error.stack ?? error}`);
+    process.exitCode = 1;
+  }
 } else {
   const previous = existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : { days: {} };
   const data = merge(previous, counted);
